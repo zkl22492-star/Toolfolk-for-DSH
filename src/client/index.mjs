@@ -139,6 +139,54 @@ function decodeUtf8(buffer) {
   return Buffer.from(buffer).toString('utf8')
 }
 
+/** 字节 → base64。分块拼接，避免大文件（studio.glb 13.8 MB）触发 `apply` 参数上限。 */
+function bytesToBase64(bytes) {
+  const chunk = 0x8000
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
+}
+
+/**
+ * 读一个工作区文件的原始字节，统一返回 base64。**跨宿主版本**：
+ *
+ * - DSH 0.1.x：`workspaceFiles.readAll(sessionId, path, signal)`，`data` 是 base64 字符串。
+ * - DSH 0.2.x：`readAll` 已被移除，字节读取并入
+ *   `readBytes(sessionId, path, options, signal)`；`data` 改为 `Uint8Array`
+ *   （multipart 直传，不再 base64），传 `{}` 表示按 `maxFileBytes` 读整文件。
+ *
+ * 只在这一层做适配，上层三处读取（快照 JSON / studio.glb / 美术图 PNG）继续按 base64 使用，
+ * 不各写一套分支。只认方法是否存在，不认 DSH 版本号。
+ */
+async function readWorkspaceFileBase64(ctx, sessionId, path, signal) {
+  const files = ctx !== null && ctx !== undefined && ctx.remote ? ctx.remote.workspaceFiles : null
+  if (files === null || files === undefined) throw new Error('宿主没有提供 workspaceFiles Remote')
+
+  const toBase64 = (data) => {
+    if (typeof data === 'string') return data
+    if (data instanceof Uint8Array) return bytesToBase64(data)
+    if (data instanceof ArrayBuffer) return bytesToBase64(new Uint8Array(data))
+    return null
+  }
+
+  if (typeof files.readAll === 'function') {
+    const value = unwrapRemote(await files.readAll(sessionId, path, signal))
+    const base64 = toBase64(value === null || value === undefined ? null : value.data)
+    if (base64 === null) throw new Error('readAll 未返回字节数据')
+    return base64
+  }
+
+  if (typeof files.readBytes !== 'function') {
+    throw new Error('宿主 workspaceFiles 既没有 readAll 也没有 readBytes，读不到 ' + String(path))
+  }
+  const value = unwrapRemote(await files.readBytes(sessionId, path, {}, signal))
+  const base64 = toBase64(value === null || value === undefined ? null : value.data)
+  if (base64 === null) throw new Error('readBytes 未返回字节数据')
+  return base64
+}
+
 /**
  * 读一份宿主状态快照，返回**第一个读到的**候选路径与快照。
  *
@@ -161,14 +209,12 @@ async function readStudioSnapshot(ctx, sessionId, preferred = null) {
   const failures = []
   for (const path of candidates) {
     try {
-      const raw = unwrapRemote(
-        await ctx.remote.workspaceFiles.readAll(sessionId, path, new AbortController().signal),
-      )
-      if (raw === null || raw === undefined || typeof raw.data !== 'string') {
+      const base64 = await readWorkspaceFileBase64(ctx, sessionId, path, new AbortController().signal)
+      if (typeof base64 !== 'string' || base64.length === 0) {
         failures.push(path + '：没有返回数据')
         continue
       }
-      return { path, snapshot: JSON.parse(decodeUtf8(base64ToArrayBuffer(raw.data))), failures }
+      return { path, snapshot: JSON.parse(decodeUtf8(base64ToArrayBuffer(base64))), failures }
     } catch (error) {
       failures.push(path + '：' + (error && error.message ? error.message : String(error)))
     }
@@ -2009,15 +2055,13 @@ function StudioView(props) {
           handleSceneStatus('宿主快照里没有模型路径：' + snapshotFailures.join('；'))
           return
         }
-        const payload = unwrapRemote(
-          await ctx.remote.workspaceFiles.readAll(sessionId, glbPath, new AbortController().signal),
-        )
+        const glbBase64 = await readWorkspaceFileBase64(ctx, sessionId, glbPath, new AbortController().signal)
         if (cancelled) return
-        if (!payload || typeof payload.data !== 'string') {
-          handleSceneStatus('readAll 未返回字节数据')
+        if (typeof glbBase64 !== 'string' || glbBase64.length === 0) {
+          handleSceneStatus('宿主没有返回模型字节数据')
           return
         }
-        const buffer = base64ToArrayBuffer(payload.data)
+        const buffer = base64ToArrayBuffer(glbBase64)
         const magic = String.fromCharCode(...new Uint8Array(buffer.slice(0, 4)))
         if (magic !== 'glTF') {
           handleSceneStatus('取回的数据不是 GLB（magic="' + magic + '"）')
@@ -2029,9 +2073,9 @@ function StudioView(props) {
         if (cancelled || hostRef.current === null) return
         const artTextures = await loadStudioArt(async file => {
           if (artRoot === null) throw new Error('宿主未提供美术图目录')
-          const payload = unwrapRemote(await ctx.remote.workspaceFiles.readAll(sessionId, artRoot + '/' + file, new AbortController().signal))
-          if (typeof payload?.data !== 'string') throw new Error('海报资源读取失败：' + file)
-          return 'data:image/png;base64,' + payload.data
+          const base64 = await readWorkspaceFileBase64(ctx, sessionId, artRoot + '/' + file, new AbortController().signal)
+          if (typeof base64 !== 'string' || base64.length === 0) throw new Error('海报资源读取失败：' + file)
+          return 'data:image/png;base64,' + base64
         })
         if (cancelled) { for (const texture of Object.values(artTextures)) texture.dispose(); return }
         mounted = mountStudio(hostRef.current, buffer, handleSceneStatus, setSelected, artTextures)

@@ -199,17 +199,30 @@ export function apply(ctx) {
       })
       if (onDisk !== null) copyOk = true
       const workspaceFiles = typeof ctx.get === 'function' ? ctx.get('workspaceFiles') : null
-      if (workspaceFiles === null || workspaceFiles === undefined || typeof workspaceFiles.readAll !== 'function') {
+      const canReadAll =
+        workspaceFiles !== null && workspaceFiles !== undefined && typeof workspaceFiles.readAll === 'function'
+      // DSH 0.2.x 移除了 readAll，整文件字节读取改由 readBytes(scope, path, {}, signal) 承担
+      const canReadBytes =
+        workspaceFiles !== null && workspaceFiles !== undefined && typeof workspaceFiles.readBytes === 'function'
+      if (!canReadAll && !canReadBytes) {
         log('workspace-relative-read', { ok: false, reason: 'workspaceFiles 服务不可用（headless profile 属预期）' })
         continue
       }
       try {
-        const got = await workspaceFiles.readAll(
-          { sessionId: firstId, workspaceRoot: root },
-          '.dsh-studio/state.json',
-          new AbortController().signal,
-        )
-        const text = Buffer.from(got.data, 'base64').toString('utf8')
+        const scope = { sessionId: firstId, workspaceRoot: root }
+        const got = canReadAll
+          ? await workspaceFiles.readAll(scope, '.dsh-studio/state.json', new AbortController().signal)
+          : await workspaceFiles.readBytes(scope, '.dsh-studio/state.json', {}, new AbortController().signal)
+        // 0.1.x 的 data 是 base64 字符串；0.2.x 是 Uint8Array
+        const raw = got === null || got === undefined ? null : got.data
+        const bytes =
+          typeof raw === 'string'
+            ? Buffer.from(raw, 'base64')
+            : ArrayBuffer.isView(raw)
+              ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+              : null
+        if (bytes === null) throw new Error('没有返回字节数据')
+        const text = bytes.toString('utf8')
         log('workspace-relative-read', {
           ok: true,
           relativePath: '.dsh-studio/state.json',
